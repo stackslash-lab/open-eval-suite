@@ -35,9 +35,9 @@ SYSTEM_PROMPT = (
 DEFAULT_PRICING = {
     "frontier": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        "model": "gemini-2.5-pro",
-        "in_per_m": 1.25,
-        "out_per_m": 10.00,
+        "model": "gemini-3.1-pro-preview",
+        "in_per_m": 2.00,
+        "out_per_m": 12.00,
     },
     "zdr_worker": {
         "base_url": "https://api.deepseek.com/chat/completions",
@@ -66,13 +66,27 @@ def load_env_key(key_name: str, default: str = "") -> str:
     return default
 
 
+def get_normalized_proxies() -> Dict[str, str]:
+    """Fix Windows registry proxy bug where Python maps local HTTP proxy to https://127.0.0.1:..."""
+    proxies = urllib.request.getproxies()
+    fixed: Dict[str, str] = {}
+    for scheme, proxy_url in proxies.items():
+        if scheme == "https" and (
+            proxy_url.startswith("https://127.0.0.1") or proxy_url.startswith("https://localhost")
+        ):
+            fixed[scheme] = "http://" + proxy_url[len("https://"):]
+        else:
+            fixed[scheme] = proxy_url
+    return fixed
+
+
 def call_openai_compatible(
     base_url: str,
     api_key: str,
     model: str,
     raw_text: str,
     pricing: Dict[str, Any],
-    timeout_sec: int = 25,
+    timeout_sec: int = 30,
 ) -> Tuple[str, float, float, str]:
     """Call any OpenAI-compatible chat completions endpoint (adds ZDR deny flag automatically for OpenRouter)."""
     payload: Dict[str, Any] = {
@@ -92,16 +106,32 @@ def call_openai_compatible(
         headers["HTTP-Referer"] = "https://stackslash.beehiiv.com"
         headers["X-Title"] = "StackSlash Open Eval Suite"
 
-    req = urllib.request.Request(
-        base_url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers=headers,
-    )
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        try:
+            import requests  # type: ignore
+            proxies = get_normalized_proxies()
+            resp = requests.post(
+                base_url,
+                json=payload,
+                headers=headers,
+                proxies=proxies if proxies else None,
+                timeout=(10, timeout_sec),
+            )
+            if resp.status_code >= 400:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                return "", 0.0, latency_ms, f"HTTP {resp.status_code}: {resp.text[:160]}"
+            body = resp.json()
+        except ImportError:
+            req = urllib.request.Request(
+                base_url,
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers=headers,
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler(get_normalized_proxies()))
+            with opener.open(req, timeout=timeout_sec) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
         latency_ms = (time.perf_counter() - t0) * 1000.0
         content = body["choices"][0]["message"]["content"]
         usage = body.get("usage", {})
@@ -109,7 +139,7 @@ def call_openai_compatible(
         out_tok = usage.get("completion_tokens", 0)
         cost = (in_tok / 1_000_000.0) * float(pricing["in_per_m"]) + (out_tok / 1_000_000.0) * float(pricing["out_per_m"])
         return content, cost, latency_ms, ""
-    except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+    except Exception as exc:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return "", 0.0, latency_ms, f"APIError: {exc}"
 
@@ -247,6 +277,10 @@ def run_benchmark(live: bool, max_budget: float, limit: int) -> None:
                 s["fallbacks"] += int(fallback_used)
                 s["total_cost"] += cost
                 s["total_ms"] += latency
+                print(
+                    f"[{strat}] {idx}/{len(records)} {rec['id']} | pass={passed} | {latency:.0f}ms | ${cost:.5f} | {err_msg[:80]}",
+                    flush=True,
+                )
 
                 rows.append({
                     "strategy": strat,
