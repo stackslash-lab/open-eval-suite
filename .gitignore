@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+results/eval_dryrun_*
+results/scorecard_dryrun_*
